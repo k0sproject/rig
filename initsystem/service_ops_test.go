@@ -94,10 +94,18 @@ func TestSystemdServiceOps(t *testing.T) {
 
 	t.Run("ServiceScriptPath returns FragmentPath output", func(t *testing.T) {
 		mr := rigtest.NewMockRunner()
-		mr.AddCommandOutput(rigtest.Contains("FragmentPath"), "/usr/lib/systemd/system/k0s.service\n")
+		mr.AddCommandOutput(rigtest.Contains("FragmentPath"), "FragmentPath=/usr/lib/systemd/system/k0s.service\n")
 		path, err := svc.ServiceScriptPath(ctx, mr, "k0s")
 		require.NoError(t, err)
 		assert.Equal(t, "/usr/lib/systemd/system/k0s.service", path)
+	})
+
+	t.Run("ServiceScriptPath errors on output without the property", func(t *testing.T) {
+		mr := rigtest.NewMockRunner()
+		mr.AddCommandOutput(rigtest.Contains("FragmentPath"), "Loaded: masked\n")
+		path, err := svc.ServiceScriptPath(ctx, mr, "k0s")
+		require.Error(t, err)
+		assert.Empty(t, path)
 	})
 
 	t.Run("ServiceScriptPath propagates error", func(t *testing.T) {

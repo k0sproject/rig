@@ -78,11 +78,18 @@ func (i Systemd) ServiceIsRunning(ctx context.Context, h cmd.ContextRunner, s st
 
 // ServiceScriptPath returns the path to a service configuration file.
 func (i Systemd) ServiceScriptPath(ctx context.Context, h cmd.ContextRunner, s string) (string, error) {
-	out, err := h.ExecOutputContext(ctx, systemctlCmd("show", "-p", "FragmentPath", s+".service").Pipe("cut", "-d=", "-f2").String())
+	// No pipe: the exit status would be the pipe's last command, so a systemctl that failed
+	// would read as a service with no script path. The property is parsed here instead, and
+	// output without it is an error rather than an empty path.
+	out, err := h.ExecOutputContext(ctx, systemctlCmd("show", "-p", "FragmentPath", s+".service").String())
 	if err != nil {
 		return "", fmt.Errorf("failed to get service %s script path: %w", s, err)
 	}
-	return strings.TrimSpace(out), nil
+	path, ok := strings.CutPrefix(strings.TrimSpace(out), "FragmentPath=")
+	if !ok {
+		return "", fmt.Errorf("failed to get service %s script path: unexpected output %q", s, strings.TrimSpace(out))
+	}
+	return path, nil
 }
 
 // ServiceEnvironmentPath returns the drop-in environment override path for the service.
