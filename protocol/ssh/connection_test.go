@@ -3,8 +3,11 @@ package ssh
 import (
 	"bufio"
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -982,6 +985,92 @@ func TestConnectStrictHostKeyCheckingAcceptsKnownHost(t *testing.T) {
 
 	require.ErrorIs(t, conn.Connect(ctx), protocol.ErrAuthFailed,
 		"a host key that is already known must pass strict checking, leaving only the credential to fail")
+}
+
+// TestConnectPrefersKnownHostKeyType covers a server that has several host keys
+// while known_hosts holds only one that the default algorithm order does not ask
+// for first, which is what clients that order them differently leave behind.
+func TestConnectPrefersKnownHostKeyType(t *testing.T) {
+	withConfigParser(t, "")
+	t.Setenv("SSH_AUTH_SOCK", "")
+
+	ecdsaKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	ecdsaSigner, err := ssh.NewSignerFromKey(ecdsaKey)
+	require.NoError(t, err)
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	rsaSigner, err := ssh.NewSignerFromKey(rsaKey)
+	require.NoError(t, err)
+
+	for name, known := range map[string]ssh.Signer{"ecdsa": ecdsaSigner, "rsa": rsaSigner} {
+		t.Run(name, func(t *testing.T) {
+			cfg := &ssh.ServerConfig{
+				PasswordCallback: func(_ ssh.ConnMetadata, _ []byte) (*ssh.Permissions, error) {
+					return nil, errAuthRejected
+				},
+			}
+			cfg.AddHostKey(newHostSigner(t))
+			cfg.AddHostKey(known)
+			addr := startSSHServer(t, cfg)
+			pinHostKey(t, addr, known)
+
+			host, portStr, err := net.SplitHostPort(addr)
+			require.NoError(t, err)
+			port, err := strconv.Atoi(portStr)
+			require.NoError(t, err)
+
+			conn, err := NewConnection(Config{
+				Address:     host,
+				Port:        port,
+				User:        "test",
+				AuthMethods: []ssh.AuthMethod{ssh.Password("wrong")},
+			})
+			require.NoError(t, err)
+			t.Cleanup(conn.Disconnect)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			require.ErrorIs(t, conn.Connect(ctx), protocol.ErrAuthFailed,
+				"the known key must be the one verified, leaving only the credential to fail")
+		})
+	}
+}
+
+// TestPreferKnownHostKeys covers which entries decide the order: the global
+// files count too, HostKeyAlias replaces the address, and SSH_KNOWN_HOSTS
+// replaces the configured files.
+func TestPreferKnownHostKeys(t *testing.T) {
+	unsetKnownHostsEnv(t)
+
+	key := newHostSigner(t).PublicKey()
+	algorithms := []string{ssh.KeyAlgoECDSA256, ssh.KeyAlgoED25519}
+	preferred := []string{ssh.KeyAlgoED25519, ssh.KeyAlgoECDSA256}
+	knownHostsFor := func(name string) string {
+		path := filepath.Join(t.TempDir(), "known_hosts")
+		require.NoError(t, os.WriteFile(path, []byte(knownhosts.Line([]string{name}, key)+"\n"), 0o600))
+		return path
+	}
+
+	c := &Connection{
+		Config: Config{Address: "host.example", Port: 2222},
+		sshConfig: &sshconfig.Config{
+			UserKnownHostsFile:   []string{"none"},
+			GlobalKnownHostsFile: []string{knownHostsFor("[host.example]:2222")},
+		},
+	}
+	ctx := context.Background()
+	require.Equal(t, preferred, c.preferKnownHostKeys(ctx, algorithms), "global file")
+
+	c.sshConfig.HostKeyAlias = "alias"
+	require.Equal(t, algorithms, c.preferKnownHostKeys(ctx, algorithms), "address entry under an alias")
+
+	c.sshConfig.GlobalKnownHostsFile = []string{knownHostsFor("[alias]:2222")}
+	require.Equal(t, preferred, c.preferKnownHostKeys(ctx, algorithms), "alias entry")
+
+	t.Setenv("SSH_KNOWN_HOSTS", knownHostsFor("[other.example]:2222"))
+	require.Equal(t, algorithms, c.preferKnownHostKeys(ctx, algorithms), "SSH_KNOWN_HOSTS set")
 }
 
 // TestConnectAuthFailure drives Connect against an in-process SSH server that

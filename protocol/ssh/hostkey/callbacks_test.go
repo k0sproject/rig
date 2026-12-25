@@ -1,8 +1,11 @@
 package hostkey_test
 
 import (
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"fmt"
 	"net"
 	"os"
@@ -840,4 +843,53 @@ func TestKnownHostsFilesCallbackDevNullRejectsUnusableAlsoVerify(t *testing.T) {
 	_, err := hostkey.KnownHostsFilesCallback("/dev/null", []string{missing}, false, false)
 	require.ErrorIs(t, err, hostkey.ErrCheckHostKey,
 		"a trust source that cannot be read must be reported, not silently contribute nothing")
+}
+
+func TestPreferKnownAlgorithms(t *testing.T) {
+	ecdsaPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	ecdsaKey, err := ssh.NewPublicKey(&ecdsaPriv.PublicKey)
+	require.NoError(t, err)
+	rsaPriv, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	rsaKey, err := ssh.NewPublicKey(&rsaPriv.PublicKey)
+	require.NoError(t, err)
+
+	const host = "host.example:2222"
+	name := knownhosts.Normalize(host)
+	algorithms := []string{ssh.CertAlgoED25519v01, ssh.KeyAlgoED25519, ssh.KeyAlgoECDSA256, ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256}
+
+	for _, tc := range []struct {
+		name  string
+		lines []string
+		want  []string
+	}{
+		{"unknown host", []string{knownhosts.Line([]string{"other.example"}, ecdsaKey)}, algorithms},
+		{
+			"ecdsa on file",
+			[]string{knownhosts.Line([]string{name}, ecdsaKey)},
+			[]string{ssh.KeyAlgoECDSA256, ssh.CertAlgoED25519v01, ssh.KeyAlgoED25519, ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256},
+		},
+		{
+			"hashed rsa entry",
+			[]string{knownhosts.Line([]string{knownhosts.HashHostname(name)}, rsaKey)},
+			[]string{ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256, ssh.CertAlgoED25519v01, ssh.KeyAlgoED25519, ssh.KeyAlgoECDSA256},
+		},
+		{
+			// The authority's own key type says nothing about the host's.
+			"certificate authority on file",
+			[]string{"@cert-authority " + knownhosts.Line([]string{name}, ecdsaKey)},
+			algorithms,
+		},
+		{
+			"certificate authority and ecdsa on file",
+			[]string{"@cert-authority " + knownhosts.Line([]string{name}, rsaKey), knownhosts.Line([]string{name}, ecdsaKey)},
+			[]string{ssh.CertAlgoED25519v01, ssh.KeyAlgoECDSA256, ssh.KeyAlgoED25519, ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeKnownHostsFile(t, tc.lines...)
+			require.Equal(t, tc.want, hostkey.PreferKnownAlgorithms([]string{path}, host, algorithms))
+		})
+	}
 }
