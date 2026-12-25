@@ -163,6 +163,87 @@ func KnownHostsReadOnlyFilesCallbackWithIPCheck(paths []string, permissive bool)
 	return wrapCheckHostIP(wrapReadOnlyCallback(hkc, permissive), hkc, permissive), nil
 }
 
+// PreferKnownAlgorithms returns algorithms with the ones the known_hosts files
+// can verify for hostname, a host:port pair, moved to the front, as OpenSSH
+// does. A server with several host keys proves only the one negotiated, and a
+// key of a type that is not on file counts as a mismatch. Files that cannot be
+// read contribute nothing.
+func PreferKnownAlgorithms(paths []string, hostname string, algorithms []string) []string {
+	var certAuthority bool
+	types := map[string]bool{}
+	files := map[string][]string{}
+	for _, entry := range knownKeys(paths, hostname) {
+		if isCertAuthority(entry, files) {
+			certAuthority = true
+		} else {
+			types[entry.Key.Type()] = true
+		}
+	}
+
+	var certs, known, others []string
+	for _, algorithm := range algorithms {
+		switch {
+		case certAuthority && strings.Contains(algorithm, "-cert-"):
+			certs = append(certs, algorithm)
+		case types[keyType(algorithm)]:
+			known = append(known, algorithm)
+		default:
+			others = append(others, algorithm)
+		}
+	}
+	return slices.Concat(certs, known, others)
+}
+
+// knownKeys returns the entries the files have for hostname.
+func knownKeys(paths []string, hostname string) []knownhosts.KnownKey {
+	mu.Lock()
+	defer mu.Unlock()
+
+	db, err := newHostKeyDB(nil, paths)
+	if err != nil {
+		return nil // the host key callback is the one to report it
+	}
+	// A key that matches nothing makes the checker list every entry it has.
+	var keyErr *knownhosts.KeyError
+	if !errors.As(db.check(hostname, &net.TCPAddr{}, noKey{}), &keyErr) {
+		return nil
+	}
+	return keyErr.Want
+}
+
+// noKey is a public key that no known_hosts entry matches.
+type noKey struct{}
+
+func (noKey) Type() string                        { return "" }
+func (noKey) Marshal() []byte                     { return nil }
+func (noKey) Verify([]byte, *ssh.Signature) error { return ErrHostKeyMismatch }
+
+// isCertAuthority reports whether the entry is an @cert-authority line, which
+// [knownhosts.KnownKey] does not say. files keeps the lines of those already
+// read, as one host can have many entries.
+func isCertAuthority(entry knownhosts.KnownKey, files map[string][]string) bool {
+	lines, ok := files[entry.Filename]
+	if !ok {
+		data, err := os.ReadFile(entry.Filename)
+		if err != nil {
+			return false
+		}
+		lines = strings.Split(string(data), "\n")
+		files[entry.Filename] = lines
+	}
+	return entry.Line <= len(lines) &&
+		strings.HasPrefix(strings.TrimSpace(lines[entry.Line-1]), "@cert-authority")
+}
+
+// keyType returns the type of key an algorithm signs with, as known_hosts
+// entries name it. The two differ for RSA only.
+func keyType(algorithm string) string {
+	if algorithm == ssh.KeyAlgoRSASHA256 || algorithm == ssh.KeyAlgoRSASHA512 {
+		return ssh.KeyAlgoRSA
+	}
+	return algorithm
+}
+
 // hostKeyDB is a set of known_hosts files parsed into a checker.
 //
 // knownhosts.New reads the files once and answers from that snapshot ever

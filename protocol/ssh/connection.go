@@ -1131,6 +1131,22 @@ func applySSHConfigOptions(sshCfg *sshconfig.Config, config *ssh.ClientConfig) {
 	}
 }
 
+// preferKnownHostKeys orders the host key algorithms so that a key
+// [Connection.hostkeyCallback] has on file for the host is asked for first.
+func (c *Connection) preferKnownHostKeys(ctx context.Context, algorithms []string) []string {
+	paths, fromEnv, _ := c.userKnownHostsPaths(ctx)
+	if !fromEnv {
+		paths = append(paths, c.sshConfig.GlobalKnownHostsFile...)
+	}
+	paths, _, _ = usableKnownHostsPaths(ctx, paths)
+
+	name := c.Address
+	if alias := c.sshConfig.HostKeyAlias; alias != "" {
+		name = strings.Trim(alias, "[]")
+	}
+	return hostkey.PreferKnownAlgorithms(paths, net.JoinHostPort(name, strconv.Itoa(c.Port)), algorithms)
+}
+
 func (c *Connection) clientConfig(ctx context.Context) (*ssh.ClientConfig, func(), error) {
 	config := &ssh.ClientConfig{
 		User: c.User,
@@ -1151,6 +1167,7 @@ func (c *Connection) clientConfig(ctx context.Context) (*ssh.ClientConfig, func(
 	config.HostKeyCallback = hkc
 
 	applySSHConfigOptions(c.sshConfig, config)
+	config.HostKeyAlgorithms = c.preferKnownHostKeys(ctx, config.HostKeyAlgorithms)
 
 	// PubkeyAuthentication is honored from the ssh config. When set to "no", all
 	// public key authentication (ssh agent and identity files) is skipped.
