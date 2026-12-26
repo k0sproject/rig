@@ -134,6 +134,8 @@ err := sudo.FS().WriteFile("/etc/motd", []byte("hello\n"), 0o644)
 if err := client.CheckSudo(ctx); err != nil { /* escalation unavailable */ }
 ```
 
+If the user's sudo asks for a password, create the client with `rig.WithSudoProvider(sudo.PasswordProvider(password))`.
+
 ### Manage the host
 
 OS detection, service control, and package management are lazy-initialized providers. 
